@@ -9,16 +9,34 @@ import { customerRouter } from './routes/customer.js';
 import { sellerRouter } from './routes/seller.js';
 import { csrfSynchronisedProtection } from './middleware/csrf.js';
 import { errorHandler, notFoundHandler } from './middleware/errors.js';
+import { getPool } from './db/pool.js';
+import { assertSessionConfiguration, createSessionMiddleware } from './middleware/session.js';
+
+const requiredAuthTables = ['user_sessions', 'password_reset_tokens'];
 
 function configuredOrigins(env) {
   return (env.CLIENT_ORIGIN || 'http://localhost:5173,http://127.0.0.1:5173')
     .split(',').map((origin) => origin.trim()).filter(Boolean);
 }
 
+async function verifyAuthSchema(pool) {
+  const result = await pool.query(
+    `SELECT to_regclass('public.user_sessions') IS NOT NULL AS has_sessions,
+            to_regclass('public.password_reset_tokens') IS NOT NULL AS has_reset_tokens,
+            EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'users' AND column_name = 'password_hash') AS has_password_hash,
+            EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'users' AND column_name = 'account_status') AS has_account_status`,
+  );
+  const schema = result.rows[0];
+  if (!schema?.has_sessions || !schema?.has_reset_tokens || !schema?.has_password_hash || !schema?.has_account_status) {
+    throw Object.assign(new Error('Custom authentication database migration is required.'), { code: 'AUTH_MIGRATION_REQUIRED' });
+  }
+}
+
 export function createApp({ sessionMiddleware = null, authUnavailableCode = 'AUTH_NOT_CONFIGURED', env = process.env } = {}) {
   const app = express();
   const allowedOrigins = configuredOrigins(env);
 
+  app.locals.authReady = Boolean(sessionMiddleware);
   app.disable('x-powered-by');
   if (env.NODE_ENV === 'production') app.set('trust proxy', 1);
   app.use(helmet());
@@ -65,4 +83,61 @@ export function createApp({ sessionMiddleware = null, authUnavailableCode = 'AUT
   return app;
 }
 
-export default createApp();
+export function createRuntimeAppInitializer({
+  getPoolFn = getPool,
+  assertSessionConfigurationFn = assertSessionConfiguration,
+  createSessionMiddlewareFn = createSessionMiddleware,
+  verifyAuthSchemaFn = verifyAuthSchema,
+} = {}) {
+  const runtimeAppPromises = new WeakMap();
+
+  return function initializeRuntimeApp({ env = process.env } = {}) {
+    let appPromise = runtimeAppPromises.get(env);
+    if (!appPromise) {
+      appPromise = (async () => {
+        let sessionMiddleware = null;
+        let authUnavailableCode = 'AUTH_NOT_READY';
+        try {
+          const pool = getPoolFn();
+          const cookie = assertSessionConfigurationFn(env);
+          if (!pool) throw Object.assign(new Error('Database pool is unavailable.'), { code: 'DATABASE_NOT_CONFIGURED' });
+          await pool.query('SELECT 1');
+          await verifyAuthSchemaFn(pool);
+          sessionMiddleware = createSessionMiddlewareFn({ pool, env });
+          authUnavailableCode = null;
+          console.info('[api-auth-ready]', { sessionCookieSecure: cookie.secure, sessionCookieSameSite: cookie.sameSite });
+        } catch (error) {
+          authUnavailableCode = error?.code === 'AUTH_MIGRATION_REQUIRED'
+            ? 'AUTH_MIGRATION_REQUIRED'
+            : error?.code === 'SESSION_SECRET_INVALID' || error?.code === 'COOKIE_CONFIGURATION_INVALID'
+              ? 'AUTH_CONFIGURATION_INVALID'
+              : 'AUTH_DEPENDENCY_UNAVAILABLE';
+          console.error('[api-auth-unavailable] API will serve health checks; auth routes return 503', {
+            errorCode: error?.code || error?.name || 'UNKNOWN', requiredAuthTables,
+          });
+        }
+
+        return createApp({ sessionMiddleware, authUnavailableCode: authUnavailableCode || undefined, env });
+      })();
+      runtimeAppPromises.set(env, appPromise);
+    }
+    return appPromise;
+  };
+}
+
+export const initializeRuntimeApp = createRuntimeAppInitializer();
+
+export function createServerlessApp({ initialize = initializeRuntimeApp, env = process.env } = {}) {
+  const app = express();
+  let appPromise;
+
+  app.use((req, res, next) => {
+    appPromise ??= Promise.resolve().then(() => initialize({ env }));
+    void appPromise.then((runtimeApp) => runtimeApp(req, res, next)).catch(next);
+  });
+  app.use(errorHandler);
+
+  return app;
+}
+
+export default createServerlessApp();
