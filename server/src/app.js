@@ -55,6 +55,10 @@ export function createApp({ sessionMiddleware = null, authUnavailableCode = 'AUT
   app.use('/api/customer', customerRouter);
   app.use('/api/seller', sellerRouter);
   app.use('/api/admin', adminRouter);
+  app.get('/', (_req, res) => res.status(200).json({
+    status: 'ok',
+    message: 'MediSeek API is running',
+  }));
   app.use(notFoundHandler);
   app.use(errorHandler);
 
